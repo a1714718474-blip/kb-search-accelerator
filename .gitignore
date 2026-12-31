@@ -1,0 +1,6 @@
+*
+!.gitignore
+!README.md
+!index.mjs
+!demo.mjs
+!test.mjs
