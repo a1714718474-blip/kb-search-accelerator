@@ -1,81 +1,109 @@
-# 通用知识库提速
+# KB Search Accelerator
 
-用 **Node.js + SQLite FTS5** 搜本地 Markdown。一次只打开一个分区，文件变更时增量更新索引，重复查询可以跨进程复用命中结果。无需安装 npm 包，也无需启动独立服务。
+**English** · [简体中文](README.zh-CN.md) · [MIT License](LICENSE)
 
-**一次实测**　300 篇文档，首次建索引并查询 44.12 ms。同一实例重复查平均 4.02 ms，每次重启进程查平均 7.37 ms，算上进程启动和退出则为 65.02 ms。下面的 demo 能在本地重做这组实验。
+Search local Markdown files with **Node.js and SQLite FTS5**. Pick a folder, search for a phrase, and get matching filenames. The index updates when files change, and repeated searches can reuse cached results even after Node exits.
 
-## 一键跑通
+No npm packages, background service, or network connection required after cloning.
 
-在项目目录使用带 FTS5 的 Node.js 24，执行
+## Quick start
+
+Use **Node.js 24** with built-in SQLite and FTS5. The demo was tested on Node.js 24.24.0.
 
 ```sh
+git clone https://github.com/a1714718474-blip/kb-search-accelerator.git
+cd kb-search-accelerator
 node demo.mjs
 ```
 
-脚本在当前目录临时生成两个分区，各含 300 篇虚构的天文或海洋笔记。查询 `观测 137`，预期只返回 `sky/137.md`。脚本逐次校验结果、缓存类型、原文读取和全文查询次数，打印计时表，最后清理本次创建的目录。运行 `node --test test.mjs` 可另外验证内容改写、改名、删除、空结果和分区隔离。
+The demo creates two temporary folders with 300 synthetic Markdown files each. It searches only the astronomy folder. You should see this match followed by a timing table.
 
-## 看懂实测
+```text
+Query: 观测 137  →  sky/137.md
+```
 
-环境为 Windows x64、Node.js 24.24.0、单机串行运行。下表单位均为毫秒，多次取算术平均。仅采集一轮，结果随存储、系统负载和目录规模变化。
+The phrase means “observation 137”. Look for six `process` rows with different process IDs. Each should report `cache = disk`, `read = 0`, and `fts = 0`. The demo checks the results and removes its temporary files on exit.
 
-### 冷启动和首次查询
+Run `node --test test.mjs` to check updates, renames, deletions, empty results, and isolation between folders.
 
-| 阶段 | 样本 | 进程启动 | 初始化 | 检索 | 进程总计 | 读原文 | FTS5 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 空库建索引并查 `星图 137` | 1 | 69.38 | 5.11 | 44.12 | 127.93 | 300 | 1 |
-| 已有索引，首次查 `观测 137` | 1 | — | 3.82 | 11.43 | — | 0 | 1 |
+## Search your own notes
 
-这里的冷启动指派生库为空。实验没有清空操作系统文件缓存。两次使用不同短语，确保第二次已有索引但没有对应的结果缓存。
-
-### 重复查询命中
-
-| 阶段 | 命中 | 进程启动 | 初始化 | 检索 | 进程总计 | 读原文 | FTS5 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 同一实例 · memory | 6/6 | — | — | 4.02 | — | 0 | 0 |
-| 同进程新实例 · disk | 6/6 | — | 0.14 | 4.28 | — | 0 | 0 |
-| 每次新进程 · disk | 6/6 | 46.71 | 3.83 | 7.37 | 65.02 | 0 | 0 |
-
-- **进程启动**从父进程发起调用到子进程进入工作函数，含运行时和静态导入。**初始化**计时覆盖动态导入和 `open()`。
-- **检索**覆盖整个 `search()`，包括首次打开分区、元数据检查和必要的增量建索引。**进程总计**还包含校验、关闭、输出和退出。共享进程的多次调用不分摊启停时间，表中以 — 表示。
-- `read` 只统计源文件正文。每次仍检查 300 个文件的元数据。`disk` 表示从 SQLite 结果表命中，操作系统也可能在内存中缓存这些页。
-
-### 小分区对照
-
-另一套采用相同思路的实现使用 2 个源文件，已有索引，每次命中 1 条。以下仅为历史计时汇总，与上面的合成样本分开统计。
-
-| 场景 | 次数 | 平均检索 ms | 平均进程总计 ms |
-| --- | ---: | ---: | ---: |
-| 首次查询，结果未缓存 | 1 | 7.2299 | — |
-| 复用实例，内存命中 | 5 | 0.2200 | — |
-| 重建实例，磁盘命中 | 6 | 1.0184 | — |
-| 重启进程，磁盘命中 | 6 | 4.1125 | 66.3613 |
-
-最后一组中有一次检索为 10.9279 ms，中位数为 2.6911 ms。样本很少，不能据此推算其他语料的加速倍数。
-
-## 查询路径与调优
-
-1. **按目录分层。** 根目录下每个一级子目录对应一个分区、一个 SQLite 文件。只枚举所选目录首层的 `.md` 文件。每次都要检查文件元数据，大目录可以按常用检索范围拆分。
-2. **先核对变化。** 比较文件名、大小、时间和文件标识。只有元数据变化的文件才重读并计算内容摘要。正文相同时保留缓存。增删、改名或正文改写会在同一事务中更新 FTS5、清空该分区的磁盘结果并推进版本号。其他实例下次看到新版本时抛弃旧内存结果。
-3. **先查内存，再查磁盘。** 实例内的 Map 保存文件名列表。SQLite 用规范化短语的摘要映射到有序行号，命中后按行号取回文件名，空结果也能缓存。两层都未命中才执行 FTS5。
-4. **固定查询语义。** 写入与查询采用相同的 Unicode 规范化、转小写和汉字单字切分，用 [FTS5 的 unicode61](https://www.sqlite.org/fts5.html#unicode61_tokenizer) 做相邻词组匹配。英文按词匹配，标点作为间隔。结果按文件名排列。修改切分逻辑时一并更换索引版本前缀，避免复用旧数据。
-5. **先看总耗时，再选优化项。** 高频调用复用实例，批量任务共用进程。若 `fts=0` 而检索仍慢，先检查分区文件数和元数据读取成本。单次命令还要单独看进程启动开销。
-
-## 接入自己的 Markdown
-
-假设有文件 `notes/sky/guide.md`，在项目目录的另一个 `.mjs` 文件中使用
+Create `notes/sky/guide.md` with the text **A field guide to the North Star**. Save this example as `search.mjs` next to [index.mjs](index.mjs) and run `node search.mjs` from the repository root.
 
 ```js
 import { open } from './index.mjs';
 
 const engine = open('./notes', './local-index');
 try {
-  const { hits, trace } = engine.search('sky', '星图');
-  console.log(hits, trace);
+  const { hits, trace } = engine.search('sky', 'north star');
+  console.log(hits);  // ['guide.md']
+  console.log(trace); // file counts, index updates and cache status
 } finally {
   engine.close();
 }
 ```
 
-适用于可信的本地目录和低并发读取。实现使用 [Node.js 内置 SQLite](https://nodejs.org/api/sqlite.html)、WAL 和同步事务，同一分区的查询会串行。缓存没有容量上限，大量不同短语会增加空间占用。源文件若在查询中途改变，请重试。
+Run it again without editing the file. The first run builds the index and reports `miss`. The second reports `disk`. Call the same search twice before `close()` to see a `memory` hit.
 
-**索引应保存在本地。** 全文表包含可搜索的正文，索引库及 WAL 文件应与原文同等保护。仓库采用文件白名单，默认忽略生成物。
+- `open(root, cacheDir)` keeps the source files and generated SQLite files in separate locations.
+- `search(section, phrase)` reads only the direct `.md` children of one section under `root`. Section names can contain letters, numbers, underscores, and hyphens.
+- Results are filenames sorted by name. Matching uses adjacent tokens in order. English text is matched by word, Han characters individually. Case is normalized and punctuation separates tokens.
+
+## Benchmarks
+
+One serial run on Windows x64 with Node.js 24.24.0 and 300 files in the selected folder. Times are in milliseconds. Repeated runs show arithmetic means. Storage, system load, and folder size affect the results.
+
+### Cold index and first query
+
+| Phase | Runs | Startup | Init | Search | End to end | Files read | FTS5 calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Build an empty index and search for `星图 137` | 1 | 69.38 | 5.11 | 44.12 | 127.93 | 300 | 1 |
+| Existing index, first search for `观测 137` | 1 | — | 3.82 | 11.43 | — | 0 | 1 |
+
+The first run starts with an empty index. The OS file cache stays intact. Changing the phrase for the second run isolates a result-cache miss on an existing index.
+
+### Repeated searches for the same phrase
+
+| Phase | Cache hits | Startup | Init | Search | End to end | Files read | FTS5 calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Same instance · memory | 6/6 | — | — | 4.02 | — | 0 | 0 |
+| New instance in the same process · disk | 6/6 | — | 0.14 | 4.28 | — | 0 | 0 |
+| New Node.js process · disk | 6/6 | 46.71 | 3.83 | 7.37 | 65.02 | 0 | 0 |
+
+**Why does a 7.37 ms search take 65.02 ms from the command line?** Starting Node alone took 46.71 ms on average. Reuse a running process for a batch of queries.
+
+- **Startup** includes launching Node and loading static imports. **Init** covers the dynamic import and `open()`.
+- **Search** covers the full `search()` call, including opening the partition on first use, checking metadata, and updating the index when needed.
+- **End to end** includes verification, closing the index, printing results, and exiting. Dashes mark timings that are shared or inapplicable.
+- **Files read** counts Markdown bodies. Every search still checks file metadata. A `disk` hit uses the SQLite result table, whose pages may be cached by the OS.
+
+### Earlier small-folder measurements
+
+A separate implementation of the same approach used two source files, an existing index, and one match per query. These historical measurements are separate from the reproducible demo above.
+
+| Scenario | Runs | Mean search (ms) | Mean end to end (ms) |
+| --- | ---: | ---: | ---: |
+| First query, cache miss | 1 | 7.2299 | — |
+| Same instance, memory hit | 5 | 0.2200 | — |
+| New instance, disk hit | 6 | 1.0184 | — |
+| New process, disk hit | 6 | 4.1125 | 66.3613 |
+
+The last group had a median search time of 2.6911 ms and one 10.9279 ms sample. Use your own workload to estimate performance.
+
+## How it works
+
+1. **Partition by folder.** Each section has its own SQLite file. If searches stay slow with `fts = 0`, check how many files the selected folder contains. Smaller sections reduce metadata checks.
+2. **Update incrementally.** Compare filenames, sizes, timestamps, and file identifiers. Read and hash only new or changed files. A timestamp change alone preserves cached results when the content matches.
+3. **Invalidate stale results.** Additions, edits, renames, and deletions update FTS5, clear that section's disk cache, and advance its generation in one transaction. Other instances discard stale memory entries on their next search.
+4. **Check memory, then SQLite.** A per-instance Map stores filenames. The disk cache maps a normalized phrase digest to ordered row IDs. Both can store empty results. Only a miss in both layers runs the full-text query.
+5. **Keep tokenization consistent.** Indexing and querying use the same normalization and [FTS5 unicode61 tokenizer](https://www.sqlite.org/fts5.html#unicode61_tokenizer). Change the index version prefix if you change tokenization rules.
+
+### Operating limits
+
+Use trusted local folders. The implementation uses [Node.js SQLite](https://nodejs.org/api/sqlite.html), WAL, and synchronous transactions. Searches within a partition serialize. The result caches have no size limit, so many distinct queries can increase memory and disk usage. Retry if files change during indexing.
+
+**Keep generated indexes private.** The full-text table contains searchable document content. Protect SQLite and WAL files as you would the original notes.
+
+## License
+
+Released under the [MIT License](LICENSE). If this helped you speed up local search, a GitHub star helps others find the project.
